@@ -1,7 +1,7 @@
 ---
 - Device: MX Master 4
 - MouseGesture: [Mouse Gesture Button]
-- KeyPress: Super_L
+- Execute: [/bin/sh, -c, 'exec "$HOME/.local/libexec/mx4-claude-chrome"']
 ---
 - Device: MX Master 4
 - MouseGesture: [Mouse Gesture Button, Mouse Left]

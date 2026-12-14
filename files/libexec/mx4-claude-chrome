@@ -1,0 +1,285 @@
+#!/usr/bin/python3
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+from Xlib import X, Xutil, display, error, protocol
+
+
+def wait_for(check, timeout=2):
+    deadline = time.monotonic() + timeout
+    while True:
+        result = check()
+        if result or time.monotonic() >= deadline:
+            return result
+        time.sleep(0.05)
+
+
+def main(state_path):
+    output = subprocess.check_output(["/usr/bin/xrandr", "--listactivemonitors"], text=True)
+    monitors = []
+    for line in output.splitlines():
+        match = re.search(r"\d+:\s+\+(\*?)\S+\s+(\d+)/\d+x(\d+)/\d+([+-]\d+)([+-]\d+)", line)
+        if match:
+            primary, width, height, x, y = match.groups()
+            monitor = tuple(map(int, (x, y, width, height)))
+            if primary:
+                monitors.insert(0, monitor)
+            else:
+                monitors.append(monitor)
+
+    if not monitors:
+        sys.exit("No active display found")
+    primary = monitors[0]
+    secondary = monitors[1] if len(monitors) > 1 else primary
+
+    connection = display.Display()
+    root = connection.screen().root
+    atom = connection.intern_atom
+
+    def values(window, name):
+        try:
+            prop = window.get_full_property(atom(name), X.AnyPropertyType)
+        except error.BadWindow:
+            return []
+        return prop.value.tolist() if prop is not None else []
+
+    def send(window, name, *data):
+        event = protocol.event.ClientMessage(
+            window=window, client_type=atom(name), data=(32, list(data) + [0] * (5 - len(data)))
+        )
+        root.send_event(event, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+        connection.flush()
+
+    workspace, = values(root, "_NET_CURRENT_DESKTOP")
+    visible_workspaces = ([workspace], [0xFFFFFFFF])
+    normal_window = atom("_NET_WM_WINDOW_TYPE_NORMAL")
+    fullscreen = atom("_NET_WM_STATE_FULLSCREEN")
+    hidden = atom("_NET_WM_STATE_HIDDEN")
+    maximized_horz = atom("_NET_WM_STATE_MAXIMIZED_HORZ")
+    maximized_vert = atom("_NET_WM_STATE_MAXIMIZED_VERT")
+    maximized = {maximized_horz, maximized_vert}
+
+    def find_window(window_class):
+        other_workspace = None
+        for wid in reversed(values(root, "_NET_CLIENT_LIST_STACKING")):
+            window = connection.create_resource_object("window", wid)
+            try:
+                if window.get_wm_class() != window_class or normal_window not in values(window, "_NET_WM_WINDOW_TYPE"):
+                    continue
+                if values(window, "_NET_WM_DESKTOP") in visible_workspaces:
+                    return window
+                if other_workspace is None:
+                    other_workspace = window
+            except error.BadWindow:
+                continue
+        return other_workspace
+
+    def client_rectangle(window):
+        position = root.translate_coords(window, 0, 0)
+        geometry = window.get_geometry()
+        return position.x, position.y, geometry.width, geometry.height
+
+    def rectangle(window):
+        x, y, width, height = client_rectangle(window)
+        left, right, top, bottom = values(window, "_GTK_FRAME_EXTENTS") or (0, 0, 0, 0)
+        return x + left, y + top, width - left - right, height - top - bottom
+
+    def monitor_for(window):
+        x, y, width, height = rectangle(window)
+        center_x = x + width // 2
+        center_y = y + height // 2
+        return next(
+            (m for m in monitors if m[0] <= center_x < m[0] + m[2] and m[1] <= center_y < m[1] + m[3]),
+            None,
+        )
+
+    def move(window, x, y, width=0, height=0):
+        axes = 15 if width and height else 3
+        flags = X.StaticGravity | (axes << 8) | (2 << 12)
+        send(window, "_NET_MOVERESIZE_WINDOW", flags, x & 0xFFFFFFFF, y & 0xFFFFFFFF, width, height)
+
+    def activate(window):
+        send(window, "_NET_ACTIVE_WINDOW", 2, X.CurrentTime)
+        return wait_for(lambda: values(root, "_NET_ACTIVE_WINDOW") == [window.id])
+
+    def set_state(window, enabled, *states):
+        def matches():
+            current = values(window, "_NET_WM_STATE")
+            return all((state in current) == enabled for state in states)
+
+        if matches():
+            return True
+        first, second = (*states, 0)[:2]
+        send(window, "_NET_WM_STATE", int(enabled), first, second, 2)
+        return wait_for(matches)
+
+    def show(window, target):
+        if values(window, "_NET_WM_DESKTOP") not in visible_workspaces:
+            send(window, "_NET_WM_DESKTOP", workspace, 2)
+            if not wait_for(lambda: values(window, "_NET_WM_DESKTOP") in visible_workspaces):
+                return False
+        if not set_state(window, False, fullscreen):
+            return False
+        if monitor_for(window) != target:
+            x, y, width, height = target
+            _, _, window_width, window_height = rectangle(window)
+            move(window, x + max(0, (width - window_width) // 2), y + max(0, (height - window_height) // 2))
+            if not wait_for(lambda: monitor_for(window) == target):
+                return False
+        return activate(window) and set_state(window, True, maximized_horz, maximized_vert) and monitor_for(window) == target
+
+    def window_for_id(wid):
+        return connection.create_resource_object("window", wid)
+
+    def visible_stack():
+        return [
+            wid for wid in values(root, "_NET_CLIENT_LIST_STACKING")
+            if values(window_for_id(wid), "_NET_WM_DESKTOP") in visible_workspaces
+            and hidden not in values(window_for_id(wid), "_NET_WM_STATE")
+        ]
+
+    def minimize(window):
+        send(window, "WM_CHANGE_STATE", Xutil.IconicState)
+        return wait_for(lambda: hidden in values(window, "_NET_WM_STATE"))
+
+    def restore_window(window, saved):
+        if saved.get("new"):
+            return minimize(window)
+        prior = set(saved["states"])
+        target_monitor = tuple(saved["monitor"]) if saved["monitor"] else None
+        if hidden not in prior and hidden in values(window, "_NET_WM_STATE") and not activate(window):
+            return False
+        if not set_state(window, False, fullscreen):
+            return False
+        if maximized <= prior or fullscreen in prior:
+            if target_monitor in monitors and monitor_for(window) != target_monitor:
+                move(window, target_monitor[0], target_monitor[1])
+                if not wait_for(lambda: monitor_for(window) == target_monitor):
+                    return False
+        else:
+            if not set_state(window, False, maximized_horz, maximized_vert):
+                return False
+            move(window, *saved["rectangle"])
+        if not all(set_state(window, state in prior, state) for state in (maximized_horz, maximized_vert, fullscreen)):
+            return False
+        desktop = saved["desktop"]
+        if desktop and (desktop == [0xFFFFFFFF] or desktop[0] < values(root, "_NET_NUMBER_OF_DESKTOPS")[0]):
+            if values(window, "_NET_WM_DESKTOP") != desktop:
+                send(window, "_NET_WM_DESKTOP", desktop[0], 2)
+                if not wait_for(lambda: values(window, "_NET_WM_DESKTOP") == desktop):
+                    return False
+        if hidden in prior and hidden not in values(window, "_NET_WM_STATE"):
+            return minimize(window)
+        return True
+
+    def restore(snapshot):
+        success = True
+        managed = set(values(root, "_NET_CLIENT_LIST_STACKING"))
+        for saved in snapshot["windows"]:
+            try:
+                window = window_for_id(saved["id"])
+                if window.id in managed and window.get_wm_class() == tuple(saved["class"]):
+                    if not restore_window(window, saved):
+                        print(f'Could not restore window {window.id:#x}', file=sys.stderr)
+                        success = False
+            except error.BadWindow:
+                continue
+
+        prior_workspace = snapshot["workspace"]
+        if values(root, "_NET_CURRENT_DESKTOP") != [prior_workspace] and prior_workspace < values(root, "_NET_NUMBER_OF_DESKTOPS")[0]:
+            send(root, "_NET_CURRENT_DESKTOP", prior_workspace, X.CurrentTime)
+            if not wait_for(lambda: values(root, "_NET_CURRENT_DESKTOP") == [prior_workspace]):
+                success = False
+        managed = set(values(root, "_NET_CLIENT_LIST_STACKING"))
+        focus = snapshot["focus"]
+        if focus and focus[0] in managed and hidden not in values(window_for_id(focus[0]), "_NET_WM_STATE"):
+            if not activate(window_for_id(focus[0])):
+                success = False
+
+        stack = [
+            wid for wid in snapshot["stack"]
+            if wid in managed and hidden not in values(window_for_id(wid), "_NET_WM_STATE")
+        ]
+        adjusted = {saved["id"] for saved in snapshot["windows"]}
+        for index in reversed(range(len(stack))):
+            wid = stack[index]
+            if wid not in adjusted or len(stack) == 1:
+                continue
+            if index + 1 < len(stack):
+                send(window_for_id(wid), "_NET_RESTACK_WINDOW", 2, stack[index + 1], X.Below)
+            else:
+                send(window_for_id(wid), "_NET_RESTACK_WINDOW", 2, stack[index - 1], X.Above)
+        return success
+
+    wm = values(root, "_NET_SUPPORTING_WM_CHECK")
+    if state_path.exists():
+        snapshot = json.loads(state_path.read_text())
+        if snapshot["wm"] == wm:
+            if restore(snapshot):
+                state_path.unlink()
+                return 0
+            return 1
+        state_path.unlink()
+
+    apps = (
+        (("google-chrome", "Google-chrome"), "google-chrome", primary),
+        (("com.anthropic.claude", "com.anthropic.Claude"), "com.anthropic.Claude", secondary),
+    )
+    snapshot = {
+        "wm": wm,
+        "workspace": workspace,
+        "focus": values(root, "_NET_ACTIVE_WINDOW"),
+        "stack": visible_stack(),
+        "windows": [],
+    }
+    targets = []
+    for window_class, launcher, target in apps:
+        window = find_window(window_class)
+        targets.append((window, window_class, launcher, target))
+        if window is not None:
+            snapshot["windows"].append({
+                "id": window.id,
+                "class": window_class,
+                "desktop": values(window, "_NET_WM_DESKTOP"),
+                "rectangle": client_rectangle(window),
+                "monitor": monitor_for(window),
+                "states": values(window, "_NET_WM_STATE"),
+            })
+
+    def save():
+        temporary = state_path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(snapshot))
+        temporary.replace(state_path)
+
+    save()
+    for window, window_class, launcher, target in targets:
+        if window is None:
+            subprocess.Popen(["/usr/bin/gtk-launch", launcher])
+            window = wait_for(lambda: find_window(window_class), timeout=15)
+            if window is not None:
+                snapshot["windows"].append({"id": window.id, "class": window_class, "new": True})
+                save()
+        if window is not None and show(window, target):
+            continue
+        print(f"Could not show {launcher} in the layout", file=sys.stderr)
+        if restore(snapshot):
+            state_path.unlink(missing_ok=True)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    lock_path = Path(os.environ["XDG_RUNTIME_DIR"]) / "mx4-claude-chrome.lock"
+    with lock_path.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit(0)
+        sys.exit(main(lock_path.with_suffix(".json")))
